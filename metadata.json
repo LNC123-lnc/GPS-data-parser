@@ -1,0 +1,5 @@
+{
+  "name": "GPS Data Parser & Map Viewer",
+  "description": "A comprehensive tool to parse, analyze, and visualize GPS trace data from text, CSV, or Excel files.",
+  "requestFramePermissions": []
+}
