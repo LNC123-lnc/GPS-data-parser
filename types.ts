@@ -14,6 +14,7 @@ export interface GPSPoint {
   description: string;
   allAttributes: Record<string, string>;
   isChecked?: boolean;
+  isGroupEven?: boolean; // Optimization for UI rendering
 }
 
 export interface GPSStats {

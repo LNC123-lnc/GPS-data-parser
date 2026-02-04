@@ -1,5 +1,7 @@
-import React, { useState, useMemo } from 'react';
-import { UploadCloud, FileText, Download, Settings, Trash2, Map as MapIcon, Table as TableIcon, ChevronDown, ChevronUp } from 'lucide-react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { UploadCloud, FileText, Download, Settings, Trash2, Map as MapIcon, Table as TableIcon, ChevronDown, ChevronUp, Calendar } from 'lucide-react';
+import { FixedSizeList as List } from 'react-window';
+import AutoSizer from 'react-virtualized-auto-sizer';
 import { parseGPSData, parseExcelFile, parseTextFile } from './utils/parser';
 import { generateKML, generateCSV } from './utils/exporter';
 import { StatsCards } from './components/StatsCards';
@@ -7,7 +9,10 @@ import { MapViewer } from './components/MapViewer';
 import { GPSPoint, GPSStats } from './types';
 
 const SAMPLE_DATA = `IMEI	Message	Type	Time
-861076082261510	Header(+RPT:) Latitude(31.813734) Longitude(119.98702) Altitude(87) Speed(0) UTC Time(20260109065951) Positioning Point Type(03)	Receive	2026-01-09`;
+861076082261510	Header(+RPT:) Latitude(31.813734) Longitude(119.98702) Altitude(87) Speed(0) UTC Time(20260109065951) Positioning Point Type(03)	Receive	2026-01-09
+$GPGGA,092750.000,5321.6802,N,00630.3372,W,1,8,1.03,61.7,M,55.2,M,,*76
+$GPRMC,092751.000,A,5321.6802,N,00630.3371,W,0.02,31.66,280511,,,A*43
+$GNGGA,071722.000,3148.8242,N,11959.2212,E,1,12,0.8,45.0,M,0.0,M,,*47`;
 
 // Helper: Calculate distance between two lat/lng points in meters
 const getDistanceMeters = (lat1: number, lon1: number, lat2: number, lon2: number) => {
@@ -87,9 +92,12 @@ const interpolatePointsOnPath = (path: {lat: number, lng: number}[], targetCount
 
 const App: React.FC = () => {
   const [inputText, setInputText] = useState('');
+  const rawContentRef = useRef<string>(''); // Store full content here to avoid rendering large strings
+
   const [gpsPoints, setGpsPoints] = useState<GPSPoint[]>([]);
   const [duplicateGroups, setDuplicateGroups] = useState<Map<string, string>>(new Map());
   const [isLoading, setIsLoading] = useState(false);
+  const [parsingProgress, setParsingProgress] = useState(0);
   const [statusMsg, setStatusMsg] = useState<{type: 'success'|'error'|'info', text: string} | null>(null);
   const [availableColumns, setAvailableColumns] = useState<string[]>([]);
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(new Set());
@@ -98,61 +106,102 @@ const App: React.FC = () => {
   
   // Navigation Tab State
   const [activeTab, setActiveTab] = useState<'data' | 'map'>('data');
+  const [selectedDate, setSelectedDate] = useState<string>('all');
 
-  // Computed Stats
+  // Refs for scrolling sync
+  const headerRef = useRef<HTMLDivElement>(null);
+  const listOuterRef = useRef<HTMLElement>(null);
+
+  // Extract unique dates from points
+  const availableDates = useMemo(() => {
+    const dates = new Set<string>();
+    gpsPoints.forEach(p => {
+        // Assume timestamp starts with YYYY-MM-DD
+        if (p.timestamp && p.timestamp.length >= 10) {
+            dates.add(p.timestamp.substring(0, 10));
+        }
+    });
+    return Array.from(dates).sort();
+  }, [gpsPoints]);
+
+  // Filter points based on selected date
+  const filteredPoints = useMemo(() => {
+      if (selectedDate === 'all') return gpsPoints;
+      return gpsPoints.filter(p => p.timestamp.startsWith(selectedDate));
+  }, [gpsPoints, selectedDate]);
+
+  // Computed Stats based on FILTERED points
   const stats: GPSStats | null = useMemo(() => {
-    if (gpsPoints.length === 0) return null;
-    const alts = gpsPoints.map(p => p.altitude);
-    const times = gpsPoints.map(p => p.timestamp).sort();
+    if (filteredPoints.length === 0) return null;
+    const alts = filteredPoints.map(p => p.altitude);
+    const times = filteredPoints.map(p => p.timestamp).sort();
     return {
-      total: gpsPoints.length,
-      duplicates: gpsPoints.filter(p => p.isDuplicate).length,
+      total: filteredPoints.length,
+      duplicates: filteredPoints.filter(p => p.isDuplicate).length,
       minAlt: Math.min(...alts),
       maxAlt: Math.max(...alts),
       timeStart: times[0] || '-',
       timeEnd: times[times.length - 1] || '-'
     };
-  }, [gpsPoints]);
+  }, [filteredPoints]);
+
+  const updateInputContent = (text: string) => {
+    rawContentRef.current = text;
+    // Truncate for display if too large (>500KB) to prevent textarea lag
+    if (text.length > 500000) {
+        setInputText(text.slice(0, 500000) + '\n... [Content truncated for performance. Full data loaded in memory] ...');
+    } else {
+        setInputText(text);
+    }
+  };
 
   const handleParse = async () => {
-    if (!inputText.trim()) {
+    const contentToParse = rawContentRef.current || inputText;
+    
+    if (!contentToParse.trim()) {
       setStatusMsg({ type: 'error', text: 'Please enter data or upload a file first.' });
       return;
     }
 
     setIsLoading(true);
+    setParsingProgress(0);
     setStatusMsg(null);
 
-    // Small delay to allow UI to show loading state
-    setTimeout(() => {
-      try {
-        const result = parseGPSData(inputText);
-        if (result.points.length === 0) {
-            setStatusMsg({ type: 'error', text: 'No valid GPS data found in input.' });
-            setIsLoading(false);
-            return;
-        }
-
-        setGpsPoints(result.points);
-        setDuplicateGroups(result.groups);
-        
-        // Extract columns
-        const cols = new Set<string>(['index', 'latitude', 'longitude', 'altitude', 'timestamp', 'speed']);
-        result.points.forEach(p => Object.keys(p.allAttributes).forEach(k => cols.add(k)));
-        const colArray = Array.from(cols);
-        setAvailableColumns(colArray);
-        setSelectedColumns(new Set(colArray.slice(0, 8))); // Select first few by default
-
-        setStatusMsg({ type: 'success', text: `Successfully parsed ${result.points.length} points.` });
-        setActiveTab('map'); // Auto switch to map
-        setIsInputCollapsed(true); // Auto collapse input to show map better
-      } catch (e) {
-        setStatusMsg({ type: 'error', text: 'Parsing failed.' });
-        console.error(e);
-      } finally {
-        setIsLoading(false);
+    try {
+      // Use async parser with progress callback
+      const result = await parseGPSData(contentToParse, (progress) => {
+          setParsingProgress(progress);
+      });
+      
+      if (result.points.length === 0) {
+          setStatusMsg({ type: 'error', text: 'No valid GPS data found in input.' });
+          setIsLoading(false);
+          return;
       }
-    }, 100);
+
+      setGpsPoints(result.points);
+      setDuplicateGroups(result.groups);
+      
+      // Reset date selection
+      setSelectedDate('all');
+      
+      // Extract columns
+      const cols = new Set<string>(['index', 'latitude', 'longitude', 'altitude', 'timestamp', 'speed']);
+      result.points.forEach(p => Object.keys(p.allAttributes).forEach(k => cols.add(k)));
+      const colArray = Array.from(cols);
+      setAvailableColumns(colArray);
+      setSelectedColumns(new Set(colArray.slice(0, 8))); // Select first few by default
+
+      setStatusMsg({ type: 'success', text: `Successfully parsed ${result.points.length} points.` });
+      setActiveTab('map'); // Auto switch to map
+      setIsInputCollapsed(true); // Auto collapse input to show map better
+    } catch (e) {
+      setStatusMsg({ type: 'error', text: 'Parsing failed.' });
+      console.error(e);
+    } finally {
+      setIsLoading(false);
+      setParsingProgress(0);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -167,7 +216,7 @@ const App: React.FC = () => {
       } else {
         text = await parseTextFile(file);
       }
-      setInputText(text);
+      updateInputContent(text);
       setStatusMsg({ type: 'info', text: 'File loaded. Click "Parse Data" to process.' });
     } catch (err) {
       setStatusMsg({ type: 'error', text: 'Failed to read file.' });
@@ -186,15 +235,23 @@ const App: React.FC = () => {
         motionState: 'Manual',
         gpsSat: 0,
         bdsSat: 0,
-        timestamp: new Date().toLocaleString(),
+        timestamp: new Date().toLocaleString('sv').replace(' ', ' '), // Try to match YYYY-MM-DD format roughly
         isDuplicate: false,
         positioningType: 'Manual',
         description: 'Manual',
         allAttributes: {},
-        isChecked: true
+        isChecked: true,
+        isGroupEven: false 
     };
-    setGpsPoints(prev => [...prev, newPoint]);
-    setStatusMsg({ type: 'success', text: 'Added manual point.' });
+    // Recalculate grouping for the new point (simplistic)
+    const prev = gpsPoints[gpsPoints.length - 1];
+    if (prev) {
+        const changed = prev.latitude !== lat || prev.longitude !== lng;
+        newPoint.isGroupEven = changed ? !prev.isGroupEven : prev.isGroupEven;
+    }
+
+    setGpsPoints(prevPoints => [...prevPoints, newPoint]);
+    setStatusMsg({ type: 'success', text: 'Added manual point (Check "All Dates" if not visible).' });
   };
 
   const handleSnapToRoute = (path: {lat: number, lng: number}[], startIndex: number, endIndex: number) => {
@@ -227,14 +284,12 @@ const App: React.FC = () => {
     for (let i = 0; i < pointsToModifyCount; i++) {
         const pointIdx = startArrIdx + i;
         
-        // strictly update geometry. 
-        // We do NOT change positioningType, preserving existing data for visualization.
         updatedPoints[pointIdx] = {
             ...updatedPoints[pointIdx],
             latitude: Number(newCoords[i].lat.toFixed(6)),
             longitude: Number(newCoords[i].lng.toFixed(6)),
             description: `Snapped to route`,
-            isDuplicate: false, // Reset duplicate status as coords changed
+            isDuplicate: false,
         };
     }
 
@@ -247,6 +302,58 @@ const App: React.FC = () => {
       if (next.has(col)) next.delete(col);
       else next.add(col);
       setSelectedColumns(next);
+  };
+
+  // Sync scroll of header with list
+  useEffect(() => {
+    const listEl = listOuterRef.current;
+    if (!listEl) return;
+
+    const handleScroll = () => {
+        if (headerRef.current) {
+            headerRef.current.scrollLeft = listEl.scrollLeft;
+        }
+    };
+    
+    listEl.addEventListener('scroll', handleScroll);
+    return () => listEl.removeEventListener('scroll', handleScroll);
+  }, [activeTab, selectedColumns]);
+
+  // Virtual Row Component using FILTERED points
+  const Row = ({ index, style }: { index: number, style: React.CSSProperties }) => {
+    const point = filteredPoints[index]; 
+    if (!point) return null;
+    
+    const rowBg = point.isGroupEven ? 'bg-white' : 'bg-blue-50';
+    const columns = Array.from(selectedColumns);
+
+    return (
+        <div 
+            style={{ 
+                ...style,
+                display: 'grid',
+                // Define grid columns directly inline to ensure alignment
+                gridTemplateColumns: `repeat(${columns.length}, minmax(140px, 1fr))`
+            }}
+            className={`border-b border-slate-100 hover:bg-blue-200 transition-colors ${rowBg}`}
+        >
+            {columns.map((col: string) => {
+                let content = (point.allAttributes as any)[col] || (point as any)[col];
+                
+                if (col === 'isDuplicate') {
+                    content = point.isDuplicate ? 
+                        <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-xs font-bold border border-red-200">Yes</span> : 
+                        <span className="text-slate-400">-</span>;
+                }
+
+                return (
+                    <div key={`${index}-${col}`} className="p-2 whitespace-nowrap text-slate-700 font-mono text-xs overflow-hidden text-ellipsis border-r border-slate-100 flex items-center">
+                        {content}
+                    </div>
+                );
+            })}
+        </div>
+    );
   };
 
   return (
@@ -262,21 +369,27 @@ const App: React.FC = () => {
               GPS Parser Pro
             </h1>
           </div>
-          <div className="text-sm text-slate-500">v2.3.0</div>
+          <div className="text-sm text-slate-500">v2.7.0 (Fast Parser)</div>
         </div>
       </header>
 
       <main className="max-w-7xl mx-auto px-4 py-8 space-y-6">
         
         {/* TOP: Input Section */}
-        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden relative">
+             {isLoading && parsingProgress > 0 && parsingProgress < 100 && (
+                 <div className="absolute top-0 left-0 w-full h-1 bg-slate-100 z-50">
+                     <div className="h-full bg-blue-500 transition-all duration-300" style={{ width: `${parsingProgress}%` }} />
+                 </div>
+             )}
+
             <div 
                 className="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center cursor-pointer hover:bg-slate-100 transition-colors"
                 onClick={() => setIsInputCollapsed(!isInputCollapsed)}
             >
                 <h2 className="font-semibold flex items-center gap-2 text-slate-700">
                     <UploadCloud size={18} className="text-blue-500"/> Data Input 
-                    {stats && <span className="text-xs font-normal text-slate-400 ml-2">({stats.total} points loaded)</span>}
+                    {gpsPoints.length > 0 && <span className="text-xs font-normal text-slate-400 ml-2">({gpsPoints.length} total points)</span>}
                 </h2>
                 {isInputCollapsed ? <ChevronDown size={20} className="text-slate-400"/> : <ChevronUp size={20} className="text-slate-400"/>}
             </div>
@@ -297,16 +410,21 @@ const App: React.FC = () => {
                                     disabled={isLoading}
                                     className="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-lg font-medium transition-colors shadow-sm disabled:opacity-50 flex justify-center items-center gap-2"
                                 >
-                                    {isLoading ? <span className="animate-spin text-xl">⟳</span> : 'Parse Data'}
+                                    {isLoading ? (
+                                        <div className="flex items-center gap-2">
+                                            <span className="animate-spin text-lg">⟳</span>
+                                            <span>{parsingProgress > 0 ? `Parsing ${parsingProgress}%` : 'Processing...'}</span>
+                                        </div>
+                                    ) : 'Parse Data'}
                                 </button>
                                 <button 
-                                     onClick={() => setInputText(SAMPLE_DATA)}
+                                     onClick={() => updateInputContent(SAMPLE_DATA)}
                                      className="px-4 py-2 border border-slate-200 rounded-lg hover:bg-slate-100 text-slate-600 text-sm font-medium"
                                 >
                                     Sample
                                 </button>
                                 <button 
-                                     onClick={() => { setInputText(''); setGpsPoints([]); setStatusMsg(null); }}
+                                     onClick={() => { updateInputContent(''); setGpsPoints([]); setStatusMsg(null); }}
                                      className="px-3 py-2 border border-red-100 text-red-500 rounded-lg hover:bg-red-50"
                                 >
                                     <Trash2 size={18} />
@@ -330,18 +448,20 @@ const App: React.FC = () => {
                             className="w-full h-full min-h-[160px] p-3 text-xs font-mono border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none resize-none bg-slate-50"
                             placeholder="Paste raw data here..."
                             value={inputText}
-                            onChange={(e) => setInputText(e.target.value)}
+                            onChange={(e) => {
+                                setInputText(e.target.value);
+                                rawContentRef.current = e.target.value;
+                            }}
                         />
                     </div>
                 </div>
             )}
         </div>
 
-        {/* Stats Section */}
+        {/* Stats Section (Based on filtered data) */}
         <StatsCards stats={stats} />
 
-        {/* BOTTOM: Output Section (Full Width) */}
-        {/* Changed min-h-[800px] to h-[800px] to enable proper internal scrolling for sticky header */}
+        {/* BOTTOM: Output Section */}
         <div className="bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col h-[800px]">
             
             {/* Toolbar */}
@@ -359,18 +479,32 @@ const App: React.FC = () => {
                     <TableIcon size={16} /> Data Table
                 </button>
                 
-                <div className="h-4 w-px bg-slate-300 mx-2 hidden md:block"></div>
+                {gpsPoints.length > 0 && availableDates.length > 0 && (
+                    <div className="flex items-center gap-2 border-l border-r border-slate-200 px-3 mx-1">
+                        <Calendar size={16} className="text-slate-500" />
+                        <select 
+                            value={selectedDate} 
+                            onChange={e => setSelectedDate(e.target.value)}
+                            className="text-sm border border-slate-300 rounded-md py-1.5 px-2 bg-slate-50 text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 min-w-[140px]"
+                        >
+                            <option value="all">All Dates ({gpsPoints.length})</option>
+                            {availableDates.map(date => (
+                                <option key={date} value={date}>{date}</option>
+                            ))}
+                        </select>
+                    </div>
+                )}
 
                 {gpsPoints.length > 0 && (
                     <>
                          <button 
-                            onClick={() => generateKML(gpsPoints, duplicateGroups, selectedColumns)}
+                            onClick={() => generateKML(filteredPoints, duplicateGroups, selectedColumns)}
                             className="px-3 py-1.5 bg-emerald-50 text-emerald-600 hover:bg-emerald-100 border border-emerald-200 rounded-md text-sm font-medium flex items-center gap-1.5 ml-auto"
                         >
                             <Download size={14} /> KML
                         </button>
                         <button 
-                            onClick={() => generateCSV(gpsPoints, Array.from(selectedColumns))}
+                            onClick={() => generateCSV(filteredPoints, Array.from(selectedColumns))}
                             className="px-3 py-1.5 bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-300 rounded-md text-sm font-medium flex items-center gap-1.5"
                         >
                             <Download size={14} /> CSV
@@ -406,7 +540,7 @@ const App: React.FC = () => {
             </div>
 
             {/* Content Area */}
-            <div className="flex-1 p-0 overflow-hidden relative">
+            <div className="flex-1 p-0 overflow-hidden relative flex flex-col">
                 {gpsPoints.length === 0 ? (
                     <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400">
                          <TableIcon size={64} className="mb-4 opacity-20" />
@@ -416,68 +550,46 @@ const App: React.FC = () => {
                 ) : (
                     <>
                         {activeTab === 'data' && (
-                            <div className="h-full overflow-auto">
-                                <table className="w-full text-sm text-left border-collapse">
-                                    <thead className="bg-slate-300 sticky top-0 z-30 shadow-sm text-xs uppercase text-slate-800 font-extrabold">
-                                        <tr>
-                                            {Array.from(selectedColumns).map(col => (
-                                                <th key={col} className="p-3 border-b border-r border-slate-400 whitespace-nowrap bg-slate-300">
-                                                    {col}
-                                                </th>
-                                            ))}
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-200">
-                                        {(() => {
-                                            let groupIndex = 0;
-                                            return gpsPoints.map((point, idx) => {
-                                                if (idx > 0) {
-                                                    const prev = gpsPoints[idx - 1];
-                                                    // Group by exact lat/long coordinates
-                                                    if (point.latitude !== prev.latitude || point.longitude !== prev.longitude) {
-                                                        groupIndex++;
-                                                    }
-                                                }
-                                                
-                                                // Alternate colors based on GROUP, not row index.
-                                                // This creates blocks of same color for identical coordinates.
-                                                const isGroupEven = groupIndex % 2 === 0;
-                                                const rowBg = isGroupEven ? 'bg-white' : 'bg-blue-50';
-
-                                                return (
-                                                    <tr 
-                                                        key={idx} 
-                                                        className={`hover:bg-blue-200 transition-colors ${rowBg}`}
-                                                    >
-                                                        {Array.from(selectedColumns).map((col: string) => {
-                                                            let content = (point.allAttributes as any)[col] || (point as any)[col];
-                                                            
-                                                            // Special formatting
-                                                            if (col === 'isDuplicate') {
-                                                                content = point.isDuplicate ? 
-                                                                    <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-xs font-bold border border-red-200">Yes</span> : 
-                                                                    <span className="text-slate-400">-</span>;
-                                                            }
-
-                                                            return (
-                                                                <td key={`${idx}-${col}`} className="p-3 border-r border-slate-200 whitespace-nowrap text-slate-700 font-mono text-xs">
-                                                                    {content}
-                                                                </td>
-                                                            );
-                                                        })}
-                                                    </tr>
-                                                );
-                                            });
-                                        })()}
-                                    </tbody>
-                                </table>
+                            <div className="h-full flex flex-col">
+                                {/* Sticky Header */}
+                                <div 
+                                    ref={headerRef}
+                                    className="bg-slate-300 text-slate-800 font-extrabold text-xs uppercase overflow-hidden flex-none border-b border-slate-400"
+                                    style={{
+                                        display: 'grid',
+                                        gridTemplateColumns: `repeat(${selectedColumns.size}, minmax(140px, 1fr))`
+                                    }}
+                                >
+                                    {Array.from(selectedColumns).map(col => (
+                                        <div key={col} className="p-3 border-r border-slate-400 whitespace-nowrap">
+                                            {col}
+                                        </div>
+                                    ))}
+                                </div>
+                                
+                                {/* Virtual List */}
+                                <div className="flex-1">
+                                    <AutoSizer>
+                                        {({ height, width }) => (
+                                            <List
+                                                height={height}
+                                                width={width}
+                                                itemCount={filteredPoints.length}
+                                                itemSize={36} // Fixed row height
+                                                outerRef={listOuterRef}
+                                            >
+                                                {Row}
+                                            </List>
+                                        )}
+                                    </AutoSizer>
+                                </div>
                             </div>
                         )}
 
                         {activeTab === 'map' && (
                             <div className="h-full w-full">
                                 <MapViewer 
-                                    points={gpsPoints} 
+                                    points={filteredPoints} 
                                     duplicateGroups={duplicateGroups}
                                     onManualAdd={handleManualAdd}
                                     onSnapToRoute={handleSnapToRoute}

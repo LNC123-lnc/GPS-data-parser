@@ -61,26 +61,26 @@ const getTypeColor = (type: string) => {
 export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAdd, onSnapToRoute }) => {
   const mapRef = useRef<L.Map | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const markersRef = useRef<L.Layer[]>([]);
+  const markersLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const pathRef = useRef<L.Polyline | null>(null);
   const manualLayerRef = useRef<L.Polyline | null>(null);
   const manualMarkersRef = useRef<L.Layer[]>([]);
+  const renderTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null); // For chunked rendering
   
   const [highlightDuplicates, setHighlightDuplicates] = useState(false);
-  const [showLabels, setShowLabels] = useState(false); // Default off for performance
-  
-  // Drawing / Editing State
+  const [showLabels, setShowLabels] = useState(false); 
   const [isDrawing, setIsDrawing] = useState(false);
   const [manualPoints, setManualPoints] = useState<L.LatLng[]>([]);
   const [snapStartIdx, setSnapStartIdx] = useState<string>('');
   const [snapEndIdx, setSnapEndIdx] = useState<string>('');
+  const [loadingProgress, setLoadingProgress] = useState(0);
 
   // Initialize Map
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
     mapRef.current = L.map(containerRef.current, {
-        preferCanvas: true // Force Canvas renderer globally where possible
+        preferCanvas: true 
     }).setView([39.9042, 116.4074], 13);
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -89,78 +89,32 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
     }).addTo(mapRef.current);
     
     L.control.scale({ imperial: false }).addTo(mapRef.current);
+    markersLayerGroupRef.current = L.layerGroup().addTo(mapRef.current);
 
     return () => {
+      if (renderTimeoutRef.current) clearTimeout(renderTimeoutRef.current);
       mapRef.current?.remove();
       mapRef.current = null;
     };
   }, []);
 
-  // Update Map Markers and Path
+  // Update Map Markers and Path (Chunked)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-
-    // Clear existing layers
-    markersRef.current.forEach(l => map.removeLayer(l));
-    markersRef.current = [];
+    
+    // Clean up previous render task
+    if (renderTimeoutRef.current) clearTimeout(renderTimeoutRef.current);
+    
+    // Clear existing
+    if (markersLayerGroupRef.current) markersLayerGroupRef.current.clearLayers();
     if (pathRef.current) map.removeLayer(pathRef.current);
+    setLoadingProgress(0);
 
     if (points.length === 0) return;
 
-    const latLngs: L.LatLngExpression[] = [];
-    
-    // Performance Optimization: Use Canvas-based CircleMarkers instead of DOM Markers
-    // This allows rendering thousands of points smoothly
-    points.forEach(point => {
-        latLngs.push([point.latitude, point.longitude]);
-        
-        const isDup = point.isDuplicate;
-
-        // 1. Determine base color from Positioning Point Type
-        let finalColor = getTypeColor(point.positioningType);
-
-        // 2. Override if it's a duplicate and duplicate highlighting is on
-        if (isDup && highlightDuplicates) {
-            // Check if it belongs to a specific colored group
-            const groupColor = point.duplicateGroupKey ? duplicateGroups.get(point.duplicateGroupKey) : null;
-            finalColor = groupColor || '#ef4444'; // Use group color or default red
-        }
-
-        // Use CircleMarker (Canvas) instead of Marker (DOM)
-        const marker = L.circleMarker([point.latitude, point.longitude], {
-            radius: 6,
-            fillColor: finalColor,
-            color: '#fff', // White border
-            weight: 1,
-            opacity: 1,
-            fillOpacity: 0.8
-        });
-
-        marker.bindPopup(`
-            <div class="font-sans text-sm p-1">
-                <h4 class="font-bold border-b pb-1 mb-2">Point #${point.index}</h4>
-                <p><b>Lat:</b> ${point.latitude}</p>
-                <p><b>Lng:</b> ${point.longitude}</p>
-                <p><b>Alt:</b> ${point.altitude}m</p>
-                <p><b>Time:</b> ${point.timestamp}</p>
-                <p><b>Type:</b> <span style="color:${finalColor}; font-weight:bold">${point.positioningType}</span></p>
-                ${isDup ? `<p class="text-red-500 font-bold mt-2">Duplicate Group</p>` : ''}
-            </div>
-        `);
-
-        if (showLabels) {
-            marker.bindTooltip(
-                `${point.index}`, 
-                { permanent: true, direction: 'top', className: 'text-xs font-bold bg-transparent border-none shadow-none text-black' }
-            );
-        }
-        
-        marker.addTo(map);
-        markersRef.current.push(marker);
-    });
-
-    // Draw Path
+    // 1. Draw Polyline immediately (fast)
+    const latLngs = points.map(p => [p.latitude, p.longitude] as L.LatLngExpression);
     if (latLngs.length > 1) {
         pathRef.current = L.polyline(latLngs, {
             color: highlightDuplicates ? '#cbd5e1' : '#3b82f6',
@@ -169,12 +123,79 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
             dashArray: highlightDuplicates ? '5, 5' : undefined
         }).addTo(map);
     }
-    
-    // Auto-fit bounds on initial load if not drawing
-    if (!isDrawing && points.length > 0) {
-       const group = new L.FeatureGroup(markersRef.current);
-       map.fitBounds(group.getBounds().pad(0.1));
+
+    // Auto-fit immediately based on path
+    if (!isDrawing && latLngs.length > 0) {
+       const bounds = L.latLngBounds(latLngs);
+       map.fitBounds(bounds.pad(0.1));
     }
+
+    // 2. Add Markers in chunks
+    const chunkSize = 2000;
+    let index = 0;
+
+    const addChunk = () => {
+        const chunkMarkers: L.Layer[] = [];
+        const limit = Math.min(index + chunkSize, points.length);
+
+        for (let i = index; i < limit; i++) {
+            const point = points[i];
+            const isDup = point.isDuplicate;
+
+            let finalColor = getTypeColor(point.positioningType);
+
+            if (isDup && highlightDuplicates) {
+                const groupColor = point.duplicateGroupKey ? duplicateGroups.get(point.duplicateGroupKey) : null;
+                finalColor = groupColor || '#ef4444'; 
+            }
+
+            const marker = L.circleMarker([point.latitude, point.longitude], {
+                radius: 6,
+                fillColor: finalColor,
+                color: '#fff', 
+                weight: 1,
+                opacity: 1,
+                fillOpacity: 0.8
+            });
+
+            marker.bindPopup(`
+                <div class="font-sans text-sm p-1">
+                    <h4 class="font-bold border-b pb-1 mb-2">Point #${point.index}</h4>
+                    <p><b>Lat:</b> ${point.latitude}</p>
+                    <p><b>Lng:</b> ${point.longitude}</p>
+                    <p><b>Alt:</b> ${point.altitude}m</p>
+                    <p><b>Time:</b> ${point.timestamp}</p>
+                    <p><b>Type:</b> <span style="color:${finalColor}; font-weight:bold">${point.positioningType}</span></p>
+                    ${isDup ? `<p class="text-red-500 font-bold mt-2">Duplicate Group</p>` : ''}
+                </div>
+            `);
+
+            if (showLabels) {
+                marker.bindTooltip(
+                    `${point.index}`, 
+                    { permanent: true, direction: 'top', className: 'text-xs font-bold bg-transparent border-none shadow-none text-black' }
+                );
+            }
+            
+            chunkMarkers.push(marker);
+        }
+
+        if (markersLayerGroupRef.current) {
+            // Using a temporary feature group or just adding to the layer group
+            chunkMarkers.forEach(m => markersLayerGroupRef.current?.addLayer(m));
+        }
+
+        index = limit;
+        setLoadingProgress(Math.min(100, Math.round((index / points.length) * 100)));
+
+        if (index < points.length) {
+            renderTimeoutRef.current = setTimeout(addChunk, 0); // Next tick
+        } else {
+            setLoadingProgress(0); // Done
+        }
+    };
+
+    addChunk();
 
   }, [points, highlightDuplicates, showLabels, duplicateGroups]);
 
@@ -191,20 +212,17 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
 
     map.on('click', handleClick);
 
-    // Clear previous manual layers
     if (manualLayerRef.current) map.removeLayer(manualLayerRef.current);
     manualMarkersRef.current.forEach(m => map.removeLayer(m));
     manualMarkersRef.current = [];
 
     if (manualPoints.length > 0) {
-        // Draw the line
         manualLayerRef.current = L.polyline(manualPoints, {
             color: '#ef4444',
             weight: 4,
             dashArray: '10, 10'
         }).addTo(map);
         
-        // Add temp markers for manual points
         manualPoints.forEach((p, idx) => {
              const m = L.circleMarker(p, { radius: 5, color: '#ef4444', fillColor: '#fff', fillOpacity: 1 }).addTo(map);
              manualMarkersRef.current.push(m);
@@ -221,12 +239,10 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
 
   // Actions
   const handleCenter = () => {
-     if (markersRef.current.length > 0 && mapRef.current) {
-        const group = new L.FeatureGroup(markersRef.current);
-        // Calculate the center of the bounds
-        const center = group.getBounds().getCenter();
-        // Zoom to level 18 (Street level) to show actual location details and spread it out
-        mapRef.current.setView(center, 18);
+     if (points.length > 0 && mapRef.current) {
+        const latLngs = points.map(p => [p.latitude, p.longitude] as [number, number]);
+        const bounds = L.latLngBounds(latLngs);
+        mapRef.current.fitBounds(bounds, { maxZoom: 18 });
      }
   };
 
@@ -242,7 +258,6 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
   };
 
   const handleManualFinish = () => {
-    // If range is provided, trigger snap
     const start = parseInt(snapStartIdx);
     const end = parseInt(snapEndIdx);
 
@@ -254,7 +269,6 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
         setSnapStartIdx('');
         setSnapEndIdx('');
     } else {
-        // Just add single points manually if no range is specified
         manualPoints.forEach(p => onManualAdd(p.lat, p.lng));
         setManualPoints([]);
         setIsDrawing(false);
@@ -271,10 +285,16 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
   };
 
   return (
-    <div className="flex flex-col h-full bg-slate-100">
+    <div className="flex flex-col h-full bg-slate-100 relative">
+        {loadingProgress > 0 && loadingProgress < 100 && (
+             <div className="absolute top-0 left-0 w-full h-1 bg-slate-200 z-50">
+                <div className="h-full bg-blue-500 transition-all duration-300" style={{ width: `${loadingProgress}%` }} />
+             </div>
+        )}
+
         <div className="p-2 border-b border-slate-200 flex justify-between items-center bg-white shadow-sm z-10">
             <h3 className="font-semibold text-slate-700 text-sm flex items-center gap-2">
-                 Map Tools
+                 Map Tools {loadingProgress > 0 && <span className="text-xs font-normal text-blue-500">({loadingProgress}%)</span>}
             </h3>
             <div className="flex gap-2 items-center">
                 <button 
