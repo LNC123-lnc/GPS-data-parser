@@ -338,12 +338,20 @@ const App: React.FC = () => {
             className={`border-b border-slate-100 hover:bg-blue-200 transition-colors ${rowBg}`}
         >
             {columns.map((col: string) => {
-                let content = (point.allAttributes as any)[col] || (point as any)[col];
+                let content: React.ReactNode = null;
                 
                 if (col === 'isDuplicate') {
                     content = point.isDuplicate ? 
                         <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-xs font-bold border border-red-200">Yes</span> : 
                         <span className="text-slate-400">-</span>;
+                } else {
+                     const rawVal = (point.allAttributes as any)[col] || (point as any)[col];
+                     // Defensive rendering to prevent Objects/Arrays from crashing React
+                     if (typeof rawVal === 'object' && rawVal !== null) {
+                        content = JSON.stringify(rawVal);
+                     } else {
+                        content = rawVal;
+                     }
                 }
 
                 return (
@@ -366,10 +374,10 @@ const App: React.FC = () => {
                 <MapIcon size={20} />
             </div>
             <h1 className="text-xl font-bold bg-gradient-to-r from-blue-700 to-blue-500 bg-clip-text text-transparent">
-              GPS Parser Pro
+              GPS Parser
             </h1>
           </div>
-          <div className="text-sm text-slate-500">v2.7.0 (Fast Parser)</div>
+          <div className="text-sm text-slate-500">v2.7.0</div>
         </div>
       </header>
 
