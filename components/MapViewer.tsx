@@ -11,7 +11,8 @@ import {
   PenTool,
   Move,
   GitCommit,
-  RotateCcw
+  RotateCcw,
+  Layers
 } from 'lucide-react';
 
 interface Props {
@@ -79,14 +80,35 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
-    mapRef.current = L.map(containerRef.current, {
-        preferCanvas: true 
-    }).setView([39.9042, 116.4074], 13);
-
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    // Define Base Layers
+    const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '© OpenStreetMap contributors',
       maxZoom: 19
-    }).addTo(mapRef.current);
+    });
+
+    const googleSat = L.tileLayer('https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
+      attribution: '© Google',
+      maxZoom: 20
+    });
+
+    const googleStreets = L.tileLayer('https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', {
+      attribution: '© Google',
+      maxZoom: 20
+    });
+
+    // Initialize map
+    mapRef.current = L.map(containerRef.current, {
+        preferCanvas: true,
+        layers: [osm] // Default to OSM
+    }).setView([39.9042, 116.4074], 13);
+
+    // Add Layer Control
+    const baseMaps = {
+        "OpenStreetMap": osm,
+        "Google Satellite": googleSat,
+        "Google Streets": googleStreets
+    };
+    L.control.layers(baseMaps, undefined, { position: 'topright' }).addTo(mapRef.current);
     
     L.control.scale({ imperial: false }).addTo(mapRef.current);
     markersLayerGroupRef.current = L.layerGroup().addTo(mapRef.current);
@@ -119,7 +141,7 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
         pathRef.current = L.polyline(latLngs, {
             color: highlightDuplicates ? '#cbd5e1' : '#3b82f6',
             weight: 3,
-            opacity: 0.6,
+            opacity: 0.8, // Increased opacity slightly for satellite visibility
             dashArray: highlightDuplicates ? '5, 5' : undefined
         }).addTo(map);
     }
@@ -143,6 +165,17 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
             const isDup = point.isDuplicate;
 
             let finalColor = getTypeColor(point.positioningType);
+            let borderColor = '#fff';
+            let weight = 1;
+
+            if (point.positioningType === 'Snapped') {
+                const cycledType = point.allAttributes?.['Positioning Point Type'];
+                if (cycledType) {
+                    finalColor = getTypeColor(cycledType);
+                }
+                borderColor = '#d946ef'; // Magenta border for snapped points
+                weight = 2;
+            }
 
             if (isDup && highlightDuplicates) {
                 const groupColor = point.duplicateGroupKey ? duplicateGroups.get(point.duplicateGroupKey) : null;
@@ -152,8 +185,8 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
             const marker = L.circleMarker([point.latitude, point.longitude], {
                 radius: 6,
                 fillColor: finalColor,
-                color: '#fff', 
-                weight: 1,
+                color: borderColor, 
+                weight: weight,
                 opacity: 1,
                 fillOpacity: 0.8
             });
@@ -350,8 +383,10 @@ export const MapViewer: React.FC<Props> = ({ points, duplicateGroups, onManualAd
         <div className="relative flex-1 bg-slate-200 w-full min-h-0">
             <div ref={containerRef} className="w-full h-full z-0" style={{minHeight: '600px'}} />
             
+            {/* Map Layer Control Hint (optional visual cue, though standard leaflet control is visible) */}
+            
             {isDrawing && (
-                <div className="absolute top-4 right-4 bg-white/95 p-4 rounded-xl shadow-xl backdrop-blur-sm z-[1000] w-72 border border-slate-200">
+                <div className="absolute top-4 right-14 bg-white/95 p-4 rounded-xl shadow-xl backdrop-blur-sm z-[1000] w-72 border border-slate-200">
                     <h4 className="text-sm font-bold text-slate-700 mb-2 flex items-center gap-2">
                         <PenTool size={14}/> Drawing Mode
                     </h4>

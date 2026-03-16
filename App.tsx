@@ -186,11 +186,11 @@ const App: React.FC = () => {
       setSelectedDate('all');
       
       // Extract columns
-      const cols = new Set<string>(['index', 'latitude', 'longitude', 'altitude', 'timestamp', 'speed']);
+      const cols = new Set<string>(['index', 'latitude', 'longitude', 'altitude', 'timestamp', 'speed', 'positioningType', 'gpsSat', 'isDuplicate']);
       result.points.forEach(p => Object.keys(p.allAttributes).forEach(k => cols.add(k)));
       const colArray = Array.from(cols);
       setAvailableColumns(colArray);
-      setSelectedColumns(new Set(colArray.slice(0, 8))); // Select first few by default
+      setSelectedColumns(new Set(colArray.slice(0, 9))); // Select first few by default
 
       setStatusMsg({ type: 'success', text: `Successfully parsed ${result.points.length} points.` });
       setActiveTab('map'); // Auto switch to map
@@ -281,20 +281,29 @@ const App: React.FC = () => {
     // Update state
     const updatedPoints = [...gpsPoints];
     
+    // Define the cycle of types to apply to snapped points
+    const typeCycle = ['00', '04', '05'];
+
     for (let i = 0; i < pointsToModifyCount; i++) {
         const pointIdx = startArrIdx + i;
+        const newType = typeCycle[i % typeCycle.length];
         
         updatedPoints[pointIdx] = {
             ...updatedPoints[pointIdx],
             latitude: Number(newCoords[i].lat.toFixed(6)),
             longitude: Number(newCoords[i].lng.toFixed(6)),
-            description: `Snapped to route`,
+            description: `Snapped to route (Type ${newType})`,
             isDuplicate: false,
+            positioningType: 'Snapped',
+            allAttributes: {
+                ...updatedPoints[pointIdx].allAttributes,
+                'Positioning Point Type': newType
+            }
         };
     }
 
     setGpsPoints(updatedPoints);
-    setStatusMsg({ type: 'success', text: `Snapped ${pointsToModifyCount} points to manual route.` });
+    setStatusMsg({ type: 'success', text: `Snapped ${pointsToModifyCount} points to manual route with varied types.` });
   };
 
   const toggleColumn = (col: string) => {
@@ -569,7 +578,7 @@ const App: React.FC = () => {
                                     }}
                                 >
                                     {Array.from(selectedColumns).map(col => (
-                                        <div key={col} className="p-3 border-r border-slate-400 whitespace-nowrap">
+                                        <div key={col} className="p-3 border-r border-slate-400 whitespace-nowrap overflow-hidden text-ellipsis" title={col}>
                                             {col}
                                         </div>
                                     ))}
